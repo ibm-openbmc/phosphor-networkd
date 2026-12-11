@@ -50,6 +50,10 @@ class Interface : public SettingsIface
         sdeventplus::utility::Timer<sdeventplus::ClockId::Monotonic>;
     std::unique_ptr<TimerType> refreshTimer;
 
+    // True once the "no neighbor IPv4 in a local subnet" error has been
+    // logged, so it is not repeated on every refresh.
+    bool v4SubnetMismatchLogged = false;
+
     std::string buildLLDPStatusCommand(bool enable) const;
     void updateInterfaceLLDPConfig(bool enable);
     void reloadLLDPService();
