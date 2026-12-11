@@ -3,6 +3,7 @@
 #include "lldp_manager.hpp"
 
 #include <arpa/inet.h>
+#include <ifaddrs.h>
 #include <lldpctl.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
@@ -10,7 +11,11 @@
 #include <phosphor-logging/elog-errors.hpp>
 #include <phosphor-logging/lg2.hpp>
 
+#include <cstdint>
 #include <fstream>
+#include <memory>
+#include <utility>
+#include <vector>
 
 namespace phosphor
 {
@@ -27,6 +32,59 @@ constexpr auto systemdObjPath = "/org/freedesktop/systemd1";
 constexpr auto systemdInterface = "org.freedesktop.systemd1.Manager";
 constexpr auto lldpFilePath = "/etc/lldpd.conf";
 constexpr auto lldpService = "lldpd.service";
+
+// IPv4 address/netmask pair
+using IPv4Subnet = std::pair<uint32_t, uint32_t>;
+
+// Returns the IPv4 subnets configured on the given local interface.
+static std::vector<IPv4Subnet> getLocalIPv4Subnets(const std::string& ifname)
+{
+    std::vector<IPv4Subnet> subnets;
+    ifaddrs* rawIfs = nullptr;
+    if (getifaddrs(&rawIfs) != 0)
+    {
+        lg2::warning("Unable to read local addresses of {IF}", "IF", ifname);
+        return subnets;
+    }
+    // Free the list even if emplace_back throws.
+    std::unique_ptr<ifaddrs, decltype(&freeifaddrs)> ifs(rawIfs, freeifaddrs);
+    for (ifaddrs* ifa = ifs.get(); ifa != nullptr; ifa = ifa->ifa_next)
+    {
+        if (ifa->ifa_addr == nullptr || ifa->ifa_netmask == nullptr ||
+            ifa->ifa_addr->sa_family != AF_INET || ifname != ifa->ifa_name)
+        {
+            continue;
+        }
+        // NOLINTBEGIN(cppcoreguidelines-pro-type-reinterpret-cast)
+        const auto* addr = reinterpret_cast<const sockaddr_in*>(ifa->ifa_addr);
+        const auto* mask =
+            reinterpret_cast<const sockaddr_in*>(ifa->ifa_netmask);
+        // NOLINTEND(cppcoreguidelines-pro-type-reinterpret-cast)
+        const uint32_t m = ntohl(mask->sin_addr.s_addr);
+        if (m == 0)
+        {
+            // A /0 mask would match every address.
+            continue;
+        }
+        subnets.emplace_back(ntohl(addr->sin_addr.s_addr), m);
+    }
+    return subnets;
+}
+
+// Returns true if addr lies in any of the given subnets.
+static bool inLocalSubnet(const std::vector<IPv4Subnet>& subnets,
+                          const in_addr& addr)
+{
+    uint32_t ip = ntohl(addr.s_addr);
+    for (const auto& [localAddr, mask] : subnets)
+    {
+        if ((ip & mask) == (localAddr & mask))
+        {
+            return true;
+        }
+    }
+    return false;
+}
 
 static bool parseLLDPEnabledFromConfig(const std::string& ifname)
 {
@@ -231,6 +289,8 @@ void Interface::refreshInterface()
         }
     }
 
+    const auto localSubnets = getLocalIPv4Subnets(ifname);
+
     lldpctl_atom_t* port = nullptr;
     bool neighborFound = false;
     lldpctl_atom_foreach(ports, port)
@@ -284,6 +344,11 @@ void Interface::refreshInterface()
 
             std::string mgmtV4;
             std::string mgmtV6;
+            // The ifindex in a management address TLV is the sender's, so it
+            // only matches the local one by coincidence. Prefer an IPv4
+            // address in a subnet of this interface and use the ifindex match
+            // only when there is none.
+            std::string mgmtV4Subnet;
             lldpctl_atom_t* mgmts =
                 lldpctl_atom_get(neigh, lldpctl_k_chassis_mgmt);
             if (mgmts)
@@ -300,16 +365,21 @@ void Interface::refreshInterface()
                     {
                         in_addr addr4;
                         in6_addr addr6;
-                        if (localIfIndex > 0)
+                        const bool isV4 = inet_pton(AF_INET, mip, &addr4) == 1;
+                        const bool isV6 = !isV4 &&
+                                          inet_pton(AF_INET6, mip, &addr6) == 1;
+
+                        if (isV4 && mgmtV4Subnet.empty() &&
+                            inLocalSubnet(localSubnets, addr4))
                         {
-                            if (ifaceIndex == localIfIndex)
-                            {
-                                if (inet_pton(AF_INET, mip, &addr4) == 1)
-                                    mgmtV4 = mip;
-                                else if (inet_pton(AF_INET6, mip, &addr6) == 1)
-                                    mgmtV6 = mip;
-                            }
-                            else
+                            mgmtV4Subnet = mip;
+                        }
+
+                        // Reject only when the local ifindex is known and
+                        // differs from the one in the TLV.
+                        if (localIfIndex > 0 && ifaceIndex != localIfIndex)
+                        {
+                            if (mgmtV4Subnet != mip)
                             {
                                 lg2::debug(
                                     "Skipping IP {IP} on MgmtIfac: {IND} — does not match local IfIndex {LOCALIND}",
@@ -319,16 +389,27 @@ void Interface::refreshInterface()
                         }
                         else
                         {
-                            lg2::info(
-                                "Local interface index could not be fetched. Assiging the IP address from lldp packet directly");
-                            if (inet_pton(AF_INET, mip, &addr4) == 1)
+                            if (localIfIndex <= 0)
+                            {
+                                lg2::info(
+                                    "Local interface index could not be fetched. Assiging the IP address from lldp packet directly");
+                            }
+                            if (isV4)
+                            {
                                 mgmtV4 = mip;
-                            else if (inet_pton(AF_INET6, mip, &addr6) == 1)
+                            }
+                            else if (isV6)
+                            {
                                 mgmtV6 = mip;
+                            }
                         }
                     }
                 }
                 lldpctl_atom_dec_ref(mgmts);
+            }
+            if (!mgmtV4Subnet.empty())
+            {
+                mgmtV4 = mgmtV4Subnet;
             }
 
             updateOrCreateReceiveObj(
